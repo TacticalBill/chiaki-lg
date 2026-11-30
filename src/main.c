@@ -218,6 +218,9 @@ static void do_wakeup(AppConfig *cfg, ChiakiLog *log)
 
 
 // ── SSL / CA certificate setup ───────────────────────────────────────────────
+// Our static libcurl has no usable default CA path on webOS, so PSN requests pass this explicitly.
+static const char *g_ca_bundle = NULL;
+
 static void setup_ssl_ca_bundle(void)
 {
     static const char *ca_paths[] = {
@@ -231,6 +234,7 @@ static void setup_ssl_ca_bundle(void)
     const char *existing = getenv("CURL_CA_BUNDLE");
     if (existing && existing[0] && access(existing, R_OK) == 0) {
         app_log_always("[SSL] Using CURL_CA_BUNDLE=%s (preset)\n", existing);
+        g_ca_bundle = existing;
         return;
     }
     for (int i = 0; ca_paths[i]; i++) {
@@ -238,6 +242,7 @@ static void setup_ssl_ca_bundle(void)
             setenv("CURL_CA_BUNDLE", ca_paths[i], 1);
             setenv("SSL_CERT_FILE",  ca_paths[i], 1);
             app_log_always("[SSL] Found CA bundle: %s\n", ca_paths[i]);
+            g_ca_bundle = ca_paths[i];
             return;
         }
     }
@@ -305,8 +310,9 @@ static void psn_curl_common(CURL *curl, CurlBuf *resp)
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA,     resp);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT,       15L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CAINFO,        g_ca_bundle);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 }
 
 // ── Token refresh ────────────────────────────────────────────────────────────
@@ -776,6 +782,12 @@ static void psn_delete_session(const char *access_token, const char *session_id)
 static void do_psn_wakeup(AppConfig *cfg, ChiakiLog *log)
 {
     app_log_always("[PSN] Starting PSN cloud wakeup sequence\n");
+
+    if (!g_ca_bundle) {
+        app_log_always("[PSN] No CA bundle to verify PSN servers — falling back to UDP wakeup\n");
+        do_wakeup(cfg, log);
+        return;
+    }
 
     // Step 0: Decode PSN account ID from base64 to numeric string
     char account_id[32];

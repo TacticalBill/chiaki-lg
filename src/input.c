@@ -84,9 +84,33 @@ typedef struct {
     int  abs_min[ABS_CNT];
     int  abs_max[ABS_CNT];
     ChordState chord;
+    bool is_ps;      // Sony pad (DualShock 4 / DualSense): face buttons are physically labelled
+    int  ps_layout;  // 0 = legacy (unknown), 1 = triggers on ABS_RX/RY, 2 = triggers on ABS_Z/RZ
 } GamepadDev;
 
+// ── DualShock 4 / DualSense touchpad (separate evdev node) ──────────────────
+// The pad's touchpad is exposed as its own device ("... Touchpad") with
+// multitouch slots and BTN_LEFT for the physical click. We forward the finger
+// positions together with the TOUCHPAD button, exactly like a real pad does, so
+// the console can tell left-click from right-click (PS2 classics use the left
+// half as Select and the right half as Start).
+#define TP_SLOTS 2
+#define CHIAKI_TP_W 1920
+#define CHIAKI_TP_H 942
+
+typedef struct {
+    int  fd;
+    int  min_x, max_x, min_y, max_y;
+    int  slot;                 // current MT slot (-1 = ignore)
+    struct {
+        bool active, has_x, has_y;
+        int  x, y;
+        int  cid;              // chiaki touch id (-1 = not started)
+    } s[TP_SLOTS];
+} TouchpadDev;
+
 struct InputContext {
+    TouchpadDev   tp;
     ChiakiControllerState state;
     pthread_mutex_t       state_mutex;
 
@@ -218,8 +242,10 @@ static bool apply_key_event(ChiakiControllerState *st, GamepadDev *pad,
     switch (code) {
     case BTN_SOUTH:      btn = CHIAKI_CONTROLLER_BUTTON_CROSS;    break;
     case BTN_EAST:       btn = CHIAKI_CONTROLLER_BUTTON_MOON;     break;
-    case BTN_NORTH:      btn = CHIAKI_CONTROLLER_BUTTON_BOX;      break;
-    case BTN_WEST:       btn = CHIAKI_CONTROLLER_BUTTON_PYRAMID;  break;
+    // Xbox pads report their labels (X=NORTH, Y=WEST); Sony pads report physical
+    // positions (Triangle=NORTH, Square=WEST), so Square/Triangle swap.
+    case BTN_NORTH:      btn = pad->is_ps ? CHIAKI_CONTROLLER_BUTTON_PYRAMID : CHIAKI_CONTROLLER_BUTTON_BOX;     break;
+    case BTN_WEST:       btn = pad->is_ps ? CHIAKI_CONTROLLER_BUTTON_BOX     : CHIAKI_CONTROLLER_BUTTON_PYRAMID; break;
     case BTN_TL:         btn = CHIAKI_CONTROLLER_BUTTON_L1;       break;
     case BTN_TR:         btn = CHIAKI_CONTROLLER_BUTTON_R1;       break;
     case BTN_TL2: /* fall-through */ case BTN_TR2: return false;
@@ -244,6 +270,24 @@ static void apply_abs_event(ChiakiControllerState *st, GamepadDev *pad,
 {
     int min = pad->abs_min[code];
     int max = pad->abs_max[code];
+
+    // Sony pads: the kernel driver decides which axis pair is the right stick and
+    // which pair is L2/R2 (hid-sony: sticks Z/RZ, triggers RX/RY; hid-playstation:
+    // sticks RX/RY, triggers Z/RZ). The layout was detected at open time.
+    if (pad->ps_layout) {
+        bool trig_on_rx = (pad->ps_layout == 1);
+        bool is_trig_l = trig_on_rx ? (code == ABS_RX) : (code == ABS_Z);
+        bool is_trig_r = trig_on_rx ? (code == ABS_RY) : (code == ABS_RZ);
+        bool is_stick_x = trig_on_rx ? (code == ABS_Z)  : (code == ABS_RX);
+        bool is_stick_y = trig_on_rx ? (code == ABS_RZ) : (code == ABS_RY);
+        if (is_trig_l || is_trig_r) {
+            uint8_t v = (max > min) ? (uint8_t)(((int64_t)(val - min) * 255) / (max - min)) : 0;
+            if (is_trig_l) st->l2_state = v; else st->r2_state = v;
+            return;
+        }
+        if (is_stick_x) { st->right_x = normalize_axis(val, min, max); return; }
+        if (is_stick_y) { st->right_y = normalize_axis(val, min, max); return; }
+    }
 
     // Xbox Wireless Controller on webOS HID driver maps axes differently from
     // standard xpad. Confirmed via diagnostic logging:
@@ -288,6 +332,69 @@ static void apply_abs_event(ChiakiControllerState *st, GamepadDev *pad,
     }
 }
 
+static uint16_t tp_scale(int v, int min, int max, int out_max)
+{
+    if (max <= min) return 0;
+    if (v < min) v = min;
+    if (v > max) v = max;
+    return (uint16_t)(((int64_t)(v - min) * (out_max - 1)) / (max - min));
+}
+
+// ── Touchpad events → chiaki touches + TOUCHPAD button ───────────────────────
+// Returns true if the controller state changed.
+static bool apply_touchpad_event(ChiakiControllerState *st, TouchpadDev *tp,
+                                 const struct input_event *ev)
+{
+    if (ev->type == EV_KEY && ev->code == BTN_LEFT) {
+        if (ev->value) st->buttons |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+        else           st->buttons &= ~CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+        return true;
+    }
+    if (ev->type == EV_ABS) {
+        switch (ev->code) {
+        case ABS_MT_SLOT:
+            tp->slot = (ev->value >= 0 && ev->value < TP_SLOTS) ? ev->value : -1;
+            break;
+        case ABS_MT_TRACKING_ID:
+            if (tp->slot < 0) break;
+            tp->s[tp->slot].active = (ev->value >= 0);
+            tp->s[tp->slot].has_x = tp->s[tp->slot].has_y = false;
+            break;
+        case ABS_MT_POSITION_X:
+            if (tp->slot < 0) break;
+            tp->s[tp->slot].x = ev->value; tp->s[tp->slot].has_x = true;
+            break;
+        case ABS_MT_POSITION_Y:
+            if (tp->slot < 0) break;
+            tp->s[tp->slot].y = ev->value; tp->s[tp->slot].has_y = true;
+            break;
+        default: break;
+        }
+        return false;
+    }
+    if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
+        bool changed = false;
+        for (int i = 0; i < TP_SLOTS; i++) {
+            if (!tp->s[i].active) {
+                if (tp->s[i].cid >= 0) {
+                    chiaki_controller_state_stop_touch(st, (uint8_t)tp->s[i].cid);
+                    tp->s[i].cid = -1;
+                    changed = true;
+                }
+                continue;
+            }
+            if (!tp->s[i].has_x || !tp->s[i].has_y) continue;
+            uint16_t x = tp_scale(tp->s[i].x, tp->min_x, tp->max_x, CHIAKI_TP_W);
+            uint16_t y = tp_scale(tp->s[i].y, tp->min_y, tp->max_y, CHIAKI_TP_H);
+            if (tp->s[i].cid < 0) tp->s[i].cid = chiaki_controller_state_start_touch(st, x, y);
+            else                  chiaki_controller_state_set_touch_pos(st, (uint8_t)tp->s[i].cid, x, y);
+            changed = true;
+        }
+        return changed;
+    }
+    return false;
+}
+
 // ── Evdev reader thread ────────────────────────────────────────────────────────
 static void *evdev_reader(void *arg)
 {
@@ -304,6 +411,11 @@ static void *evdev_reader(void *arg)
                 if (ctx->pads[i].fd > maxfd)
                     maxfd = ctx->pads[i].fd;
             }
+        }
+
+        if (ctx->tp.fd >= 0) {
+            FD_SET(ctx->tp.fd, &rfds);
+            if (ctx->tp.fd > maxfd) maxfd = ctx->tp.fd;
         }
 
         if (maxfd < 0) { usleep(50000); continue; }
@@ -325,6 +437,39 @@ static void *evdev_reader(void *arg)
         }
 
         if (sel <= 0) continue;
+
+        if (ctx->tp.fd >= 0 && FD_ISSET(ctx->tp.fd, &rfds)) {
+            struct input_event tev;
+            bool tchanged = false;
+            for (int k = 0; k < 64; k++) {
+                ssize_t tn = read(ctx->tp.fd, &tev, sizeof(tev));
+                if (tn < 0) {
+                    if (errno == EAGAIN || errno == EINTR) break;
+                    app_log("[INPUT] Touchpad disconnected\n");
+                    close(ctx->tp.fd);
+                    ctx->tp.fd = -1;
+                    break;
+                }
+                if (tn != sizeof(tev)) break;
+                pthread_mutex_lock(&ctx->state_mutex);
+                if (apply_touchpad_event(&ctx->state, &ctx->tp, &tev)) tchanged = true;
+                if (tev.type == EV_SYN && tev.code == SYN_REPORT && tchanged && ctx->session) {
+                    ChiakiControllerState tsnap = ctx->state;
+                    pthread_mutex_unlock(&ctx->state_mutex);
+                    chiaki_session_set_controller_state(ctx->session, &tsnap);
+                    tchanged = false;
+                    continue;
+                }
+                pthread_mutex_unlock(&ctx->state_mutex);
+            }
+            // Click (BTN_LEFT) arrives before SYN_REPORT; flush any leftover change.
+            if (tchanged && ctx->session) {
+                pthread_mutex_lock(&ctx->state_mutex);
+                ChiakiControllerState tsnap = ctx->state;
+                pthread_mutex_unlock(&ctx->state_mutex);
+                chiaki_session_set_controller_state(ctx->session, &tsnap);
+            }
+        }
 
         for (int i = 0; i < ctx->num_pads; i++) {
             if (ctx->pads[i].fd < 0) continue;
@@ -408,6 +553,7 @@ static bool is_gamepad(int fd, const char *name)
 static void open_gamepads(InputContext *ctx)
 {
     ctx->num_pads = 0;
+    ctx->tp.fd = -1;
     for (int i = 0; i < MAX_GAMEPADS; i++) {
         ctx->pads[i].fd = -1;
         ctx->pads[i].path[0] = '\0';
@@ -446,6 +592,31 @@ static void open_gamepads(InputContext *ctx)
             }
         }
 
+        // Detect Sony pads (vendor 0x054c) and which axis pair carries L2/R2.
+        // A trigger rests at its minimum, a stick rests near the middle.
+        pad->is_ps = false;
+        pad->ps_layout = 0;
+        struct input_id devid;
+        if (ioctl(fd, EVIOCGID, &devid) == 0 && devid.vendor == 0x054c) {
+            pad->is_ps = true;
+            struct input_absinfo ax[4];
+            int axes[4] = { ABS_RX, ABS_RY, ABS_Z, ABS_RZ };
+            bool ok = true;
+            for (int k = 0; k < 4; k++)
+                if (ioctl(fd, EVIOCGABS(axes[k]), &ax[k]) < 0) ok = false;
+            if (ok) {
+                #define AT_MIN(a) (((a).maximum > (a).minimum) && \
+                    ((int64_t)((a).value - (a).minimum) * 10 <= (int64_t)((a).maximum - (a).minimum)))
+                bool rx_rest_min = AT_MIN(ax[0]) && AT_MIN(ax[1]);
+                bool z_rest_min  = AT_MIN(ax[2]) && AT_MIN(ax[3]);
+                #undef AT_MIN
+                if (rx_rest_min && !z_rest_min)      pad->ps_layout = 1;
+                else if (z_rest_min && !rx_rest_min) pad->ps_layout = 2;
+            }
+            app_log_always("[INPUT] Sony pad \"%s\": face buttons physical, trigger layout=%d "
+                           "(1=RX/RY, 2=Z/RZ, 0=legacy)\n", devname, pad->ps_layout);
+        }
+
         // EVIOCGRAB: take exclusive ownership.
         // Once grabbed, webOS's hidd daemon and Wayland compositor can no longer
         // see events from this device — B→Back, A→OK, Guide→Home system
@@ -470,6 +641,49 @@ static void open_gamepads(InputContext *ctx)
         app_log("[INPUT] Opened gamepad: \"%s\" @ %s\n", devname, path);
     }
     closedir(dir);
+
+    // ── Sony touchpad node (separate evdev device) ──────────────────────────
+    if (ctx->num_pads > 0 && ctx->tp.fd < 0) {
+        DIR *d2 = opendir("/dev/input");
+        struct dirent *e2;
+        while (d2 && (e2 = readdir(d2)) != NULL) {
+            if (strncmp(e2->d_name, "event", 5) != 0) continue;
+            char tpath[64];
+            snprintf(tpath, sizeof(tpath), "/dev/input/%s", e2->d_name);
+            int tfd = open(tpath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (tfd < 0) continue;
+
+            struct input_id tid;
+            char tname[256] = {0};
+            ioctl(tfd, EVIOCGNAME(sizeof(tname) - 1), tname);
+            uint8_t tabs[(ABS_MAX + 7) / 8];
+            memset(tabs, 0, sizeof(tabs));
+            ioctl(tfd, EVIOCGBIT(EV_ABS, sizeof(tabs)), tabs);
+            struct input_absinfo ax, ay;
+            if (ioctl(tfd, EVIOCGID, &tid) != 0 || tid.vendor != 0x054c ||
+                !strstr(tname, "Touchpad") ||
+                !EVDEV_BITS_TEST(tabs, ABS_MT_POSITION_X) ||
+                ioctl(tfd, EVIOCGABS(ABS_MT_POSITION_X), &ax) < 0 ||
+                ioctl(tfd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) < 0) {
+                close(tfd);
+                continue;
+            }
+            ctx->tp.min_x = ax.minimum; ctx->tp.max_x = ax.maximum;
+            ctx->tp.min_y = ay.minimum; ctx->tp.max_y = ay.maximum;
+            ctx->tp.slot = 0;
+            for (int s = 0; s < TP_SLOTS; s++) {
+                memset(&ctx->tp.s[s], 0, sizeof(ctx->tp.s[s]));
+                ctx->tp.s[s].cid = -1;
+            }
+            if (ioctl(tfd, EVIOCGRAB, 1) < 0)
+                app_log("[INPUT] EVIOCGRAB FAILED for touchpad %s: %s\n", tpath, strerror(errno));
+            ctx->tp.fd = tfd;
+            app_log_always("[INPUT] Touchpad: \"%s\" @ %s  X %d..%d  Y %d..%d (click + position forwarded)\n",
+                           tname, tpath, ax.minimum, ax.maximum, ay.minimum, ay.maximum);
+            break;
+        }
+        if (d2) closedir(d2);
+    }
 
     if (ctx->num_pads == 0)
         app_log("[INPUT] No physical gamepads found — TV remote only\n");
@@ -508,6 +722,10 @@ void input_fini(InputContext *ctx)
     if (!ctx) return;
     ctx->running = false;
     pthread_join(ctx->reader_thread, NULL);
+    if (ctx->tp.fd >= 0) {
+        ioctl(ctx->tp.fd, EVIOCGRAB, 0);
+        close(ctx->tp.fd);
+    }
     for (int i = 0; i < ctx->num_pads; i++) {
         if (ctx->pads[i].fd >= 0) {
             ioctl(ctx->pads[i].fd, EVIOCGRAB, 0);
